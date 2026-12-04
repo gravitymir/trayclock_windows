@@ -146,6 +146,7 @@ fn main() {
         DwmSetWindowAttribute(popup, DWMWA_WINDOW_CORNER_PREFERENCE as _, &round as *const _ as _, 4);
         let dark: BOOL = 1;
         DwmSetWindowAttribute(popup, DWMWA_USE_IMMERSIVE_DARK_MODE as _, &dark as *const _ as _, 4);
+        enable_blur(popup);
 
         let tb = wide("TaskbarCreated");
         TASKBAR_CREATED.store(RegisterWindowMessageW(tb.as_ptr()), Relaxed);
@@ -173,6 +174,43 @@ fn main() {
             DispatchMessageW(&msg);
         }
     }
+}
+
+/// Размытие того, что под окном (как у меню Windows 11). Делается через недокументированную
+/// SetWindowCompositionAttribute из user32; если её нет — окно остаётся просто полупрозрачным.
+unsafe fn enable_blur(hwnd: HWND) {
+    #[repr(C)]
+    struct AccentPolicy {
+        state: u32,
+        flags: u32,
+        gradient: u32,
+        animation: u32,
+    }
+    #[repr(C)]
+    struct CompositionData {
+        attribute: u32,
+        data: *mut core::ffi::c_void,
+        size: usize,
+    }
+    type SetWca = unsafe extern "system" fn(HWND, *mut CompositionData) -> BOOL;
+    const WCA_ACCENT_POLICY: u32 = 19;
+    const ACCENT_ENABLE_BLURBEHIND: u32 = 3;
+
+    let user32 = GetModuleHandleW(wide("user32.dll").as_ptr());
+    let Some(f) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+        user32, b"SetWindowCompositionAttribute\0".as_ptr(),
+    ) else {
+        return;
+    };
+    let set: SetWca = std::mem::transmute(f);
+    // Тон даёт сам рисунок окна (чёрный с BG_ALPHA), поэтому подкраска размытия прозрачная.
+    let mut accent = AccentPolicy { state: ACCENT_ENABLE_BLURBEHIND, flags: 0, gradient: 0, animation: 0 };
+    let mut data = CompositionData {
+        attribute: WCA_ACCENT_POLICY,
+        data: &mut accent as *mut _ as _,
+        size: size_of::<AccentPolicy>(),
+    };
+    set(hwnd, &mut data);
 }
 
 unsafe fn tray_data(host: HWND) -> NOTIFYICONDATAW {
@@ -310,11 +348,54 @@ unsafe fn refresh_icon_rect() {
     id.hWnd = HOST.load(Relaxed) as HWND;
     id.uID = TRAY_ID;
     let mut r: RECT = zeroed();
-    if Shell_NotifyIconGetRect(&id, &mut r) != S_OK {
+    // Спрятанной под «^» иконке Windows отдаёт прямоугольник самой стрелки:
+    // ловить там нажатие нельзя, иначе стрелка перестаёт открывать скрытые значки.
+    if Shell_NotifyIconGetRect(&id, &mut r) != S_OK || icon_promoted() == Some(false) {
         r = zeroed();
     }
     for (slot, v) in ICON_RECT.iter().zip([r.left, r.top, r.right, r.bottom]) {
         slot.store(v, Relaxed);
+    }
+}
+
+/// Стоит ли иконка на панели задач (а не под «^»). Windows 11 хранит это в
+/// HKCU\Control Panel\NotifyIconSettings\<id>: ExecutablePath и IsPromoted (1 — на панели,
+/// нет значения или 0 — спрятана). None — запись не найдена (старая Windows и т.п.).
+fn icon_promoted() -> Option<bool> {
+    use windows_sys::Win32::System::Registry::*;
+    let exe = std::env::current_exe().ok()?.to_string_lossy().to_lowercase();
+    let base = "Control Panel\\NotifyIconSettings";
+    unsafe {
+        let mut root: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, wide(base).as_ptr(), 0, KEY_READ, &mut root) != 0 {
+            return None;
+        }
+        let read_sz = |key: &[u16], value: &str| -> Option<String> {
+            let mut buf = [0u16; 1024];
+            let mut len = (buf.len() * 2) as u32;
+            let ok = RegGetValueW(root, key.as_ptr(), wide(value).as_ptr(), RRF_RT_REG_SZ,
+                null_mut(), buf.as_mut_ptr() as _, &mut len) == 0;
+            ok.then(|| String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)]))
+        };
+        let mut result = None;
+        let mut name = [0u16; 256];
+        for i in 0.. {
+            let mut n = name.len() as u32;
+            if RegEnumKeyExW(root, i, name.as_mut_ptr(), &mut n, null(), null_mut(), null_mut(), null_mut()) != 0 {
+                break;
+            }
+            let sub: Vec<u16> = name[..n as usize].iter().copied().chain(Some(0)).collect();
+            if read_sz(&sub, "ExecutablePath").map(|p| p.to_lowercase()).as_deref() == Some(exe.as_str()) {
+                let mut v: u32 = 0;
+                let mut len = 4u32;
+                let got = RegGetValueW(root, sub.as_ptr(), wide("IsPromoted").as_ptr(), RRF_RT_REG_DWORD,
+                    null_mut(), &mut v as *mut u32 as _, &mut len) == 0;
+                result = Some(got && v != 0);
+                break;
+            }
+        }
+        RegCloseKey(root);
+        result
     }
 }
 
