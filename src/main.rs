@@ -323,13 +323,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_DESTROY => {
             if hwnd as isize == HOST.load(Relaxed) {
                 remove_tray(hwnd);
+                // Лишняя иконка от всплывающего окна могла остаться от старых версий.
+                remove_tray(POPUP.load(Relaxed) as HWND);
                 PostQuitMessage(0);
             }
             0
         }
         _ if msg != 0 && msg == TASKBAR_CREATED.load(Relaxed) => {
-            // Explorer перезапустился — иконку нужно добавить заново.
-            add_tray(hwnd);
+            // Explorer (пере)создал панель задач — иконку нужно добавить заново.
+            // Сообщение получают все окна верхнего уровня, в том числе всплывающее,
+            // поэтому добавляем только от окна-хозяина: иначе появится вторая,
+            // «немая» иконка (её прямоугольник хук мыши не знает).
+            if hwnd as isize == HOST.load(Relaxed) {
+                add_tray(hwnd);
+                refresh_icon_rect();
+            }
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
