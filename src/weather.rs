@@ -3,11 +3,14 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::System::Registry::{
+    RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+};
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -50,6 +53,11 @@ city =
 # Или точные координаты (тогда city — только подпись в окне):
 # lat = 50.45
 # lon = 30.52
+
+# Прокси для запросов погоды. Пусто — берётся из настроек Windows.
+# Можно задать вручную (proxy = http://192.168.1.1:3128)
+# или запретить (proxy = none). Учитывается при запуске программы.
+# proxy =
 ";
 
 pub fn refresh_now() {
@@ -128,8 +136,140 @@ pub fn start(host: isize) {
     });
 }
 
+/// Прокси, заданный вручную в trayclock.ini.
+fn ini_proxy() -> Option<String> {
+    let text = std::fs::read_to_string(config_path()).ok()?;
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        if key.trim().eq_ignore_ascii_case("proxy") {
+            let value = value.trim();
+            return if value.is_empty() { None } else { Some(value.to_string()) };
+        }
+    }
+    None
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+const INET_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+fn reg_dword(name: &str) -> Option<u32> {
+    let (sub, val) = (wide(INET_KEY), wide(name));
+    let mut data: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            val.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    (rc == 0).then_some(data)
+}
+
+fn reg_string(name: &str) -> Option<String> {
+    let (sub, val) = (wide(INET_KEY), wide(name));
+    let mut size: u32 = 0;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            val.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    if rc != 0 || size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; size as usize / 2 + 1];
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            val.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+/// Прокси из системных настроек Windows. ureq, в отличие от браузеров
+/// и .NET, сам их не читает, поэтому достаём адрес из реестра руками.
+fn system_proxy() -> Option<String> {
+    if reg_dword("ProxyEnable")? == 0 {
+        return None;
+    }
+    let raw = reg_string("ProxyServer")?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    // Либо "host:port" на все протоколы, либо "http=host:port;https=host:port".
+    let addr = if raw.contains('=') {
+        let (mut https, mut http) = (None, None);
+        for part in raw.split(';') {
+            let part = part.trim();
+            if let Some(rest) = part.strip_prefix("https=") {
+                https = Some(rest.trim().to_string());
+            } else if let Some(rest) = part.strip_prefix("http=") {
+                http = Some(rest.trim().to_string());
+            }
+        }
+        https.or(http)?
+    } else {
+        raw.to_string()
+    };
+    match addr.as_str() {
+        "" => None,
+        a if a.contains("://") => Some(addr.clone()),
+        a => Some(format!("http://{a}")),
+    }
+}
+
+/// Агент создаётся один раз: сначала смотрим ini, потом системный прокси.
+/// `proxy = none` в ini заставляет ходить напрямую.
+fn agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        let mut builder = ureq::AgentBuilder::new();
+        let chosen = match ini_proxy() {
+            Some(v) if matches!(v.to_lowercase().as_str(), "none" | "off" | "direct" | "-") => None,
+            Some(v) if v.contains("://") => Some(v),
+            Some(v) => Some(format!("http://{v}")),
+            None => system_proxy(),
+        };
+        if let Some(addr) = chosen {
+            if let Ok(proxy) = ureq::Proxy::new(&addr) {
+                builder = builder.proxy(proxy);
+            }
+        }
+        builder.build()
+    })
+}
+
 fn get_json(url: &str) -> Result<Value, String> {
-    let body = ureq::get(url)
+    let body = agent()
+        .get(url)
         .timeout(Duration::from_secs(15))
         .call()
         .map_err(|e| format!("нет связи с сервером погоды ({})", short_err(&e.to_string())))?
