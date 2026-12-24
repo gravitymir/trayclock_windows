@@ -49,6 +49,7 @@ const CMD_REFRESH: usize = 1;
 const CMD_SETTINGS: usize = 2;
 const CMD_EXIT: usize = 3;
 const CMD_AUTOSTART: usize = 4;
+const CMD_SHOW: usize = 5;
 
 /// Размер окна в логических пикселях (96 dpi).
 const POPUP_W: i32 = 370;
@@ -72,6 +73,17 @@ const TIMER_RECT: usize = 3;
 static HOOKED: AtomicBool = AtomicBool::new(false);
 static HOLDING: AtomicBool = AtomicBool::new(false);
 static ICON_RECT: [AtomicI32; 4] = [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)];
+
+/// Показ по пункту меню «Показать часы»: окно висит без зажатой кнопки, пока не щёлкнут мимо.
+/// Нужен, потому что спрятанную под «^» иконку зажать нельзя (см. refresh_icon_rect).
+const TIMER_STICKY_EXIT: usize = 4;
+static STICKY: AtomicBool = AtomicBool::new(false);
+/// Проверка «иконка под стрелкой?» вскоре после старта: ключ реестра с настройками
+/// иконки Explorer заводит только после того, как увидит её, поэтому не сразу.
+const TIMER_PROMOTE: usize = 5;
+/// Мы сами записали IsPromoted в этот запуск. Explorer применит это при следующем входе,
+/// а до тех пор иконка физически остаётся под «^», и верить реестру нельзя.
+static PROMOTE_PENDING: AtomicBool = AtomicBool::new(false);
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -156,6 +168,7 @@ fn main() {
 
         refresh_icon_rect();
         SetTimer(host, TIMER_RECT, 2000, None);
+        SetTimer(host, TIMER_PROMOTE, 4000, None);
         let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), hinst, 0);
         HOOKED.store(!hook.is_null(), Relaxed);
 
@@ -241,6 +254,27 @@ unsafe fn remove_tray(host: HWND) {
     Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
+/// Копирует строку в поле фиксированной длины, обрезая по границе и оставляя место под ноль.
+fn fill(dst: &mut [u16], s: &str) {
+    let mut n = 0;
+    for c in s.encode_utf16().take(dst.len() - 1) {
+        dst[n] = c;
+        n += 1;
+    }
+    dst[n] = 0;
+}
+
+/// Всплывающая подсказка от иконки (в Windows 11 показывается как уведомление,
+/// поэтому может быть не видна при включённом «Не беспокоить»).
+unsafe fn balloon(host: HWND, title: &str, text: &str) {
+    let mut nid = tray_data(host);
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+    fill(&mut nid.szInfoTitle, title);
+    fill(&mut nid.szInfo, text);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_TRAY => {
@@ -275,7 +309,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             } else {
                 GetAsyncKeyState(vk) as u16 & 0x8000 == 0
             };
-            if !DEMO.load(Relaxed) && released {
+            if !DEMO.load(Relaxed) && !STICKY.load(Relaxed) && released {
                 hide_popup();
             } else {
                 let mut st: SYSTEMTIME = zeroed();
@@ -288,6 +322,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER if wp == TIMER_RECT => {
             refresh_icon_rect();
+            0
+        }
+        WM_TIMER if wp == TIMER_STICKY_EXIT => {
+            hide_popup();
+            0
+        }
+        WM_TIMER if wp == TIMER_PROMOTE => {
+            KillTimer(hwnd, TIMER_PROMOTE);
+            check_promoted(hwnd);
             0
         }
         WM_HOLD => {
@@ -358,7 +401,10 @@ unsafe fn refresh_icon_rect() {
     let mut r: RECT = zeroed();
     // Спрятанной под «^» иконке Windows отдаёт прямоугольник самой стрелки:
     // ловить там нажатие нельзя, иначе стрелка перестаёт открывать скрытые значки.
-    if Shell_NotifyIconGetRect(&id, &mut r) != S_OK || icon_promoted() == Some(false) {
+    if Shell_NotifyIconGetRect(&id, &mut r) != S_OK
+        || PROMOTE_PENDING.load(Relaxed)
+        || icon_promoted() == Some(false)
+    {
         r = zeroed();
     }
     for (slot, v) in ICON_RECT.iter().zip([r.left, r.top, r.right, r.bottom]) {
@@ -366,16 +412,15 @@ unsafe fn refresh_icon_rect() {
     }
 }
 
-/// Стоит ли иконка на панели задач (а не под «^»). Windows 11 хранит это в
-/// HKCU\Control Panel\NotifyIconSettings\<id>: ExecutablePath и IsPromoted (1 — на панели,
-/// нет значения или 0 — спрятана). None — запись не найдена (старая Windows и т.п.).
-fn icon_promoted() -> Option<bool> {
+/// Подключ HKCU\Control Panel\NotifyIconSettings, где Windows 11 держит настройки нашей
+/// иконки: ищем по ExecutablePath, имя подключа — хеш, его не угадать. None — записи нет
+/// (Explorer ещё не видел иконку, или это не Windows 11).
+fn notify_icon_key() -> Option<Vec<u16>> {
     use windows_sys::Win32::System::Registry::*;
     let exe = std::env::current_exe().ok()?.to_string_lossy().to_lowercase();
-    let base = "Control Panel\\NotifyIconSettings";
     unsafe {
         let mut root: HKEY = null_mut();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, wide(base).as_ptr(), 0, KEY_READ, &mut root) != 0 {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, wide(NOTIFY_ICON_BASE).as_ptr(), 0, KEY_READ, &mut root) != 0 {
             return None;
         }
         let read_sz = |key: &[u16], value: &str| -> Option<String> {
@@ -394,16 +439,107 @@ fn icon_promoted() -> Option<bool> {
             }
             let sub: Vec<u16> = name[..n as usize].iter().copied().chain(Some(0)).collect();
             if read_sz(&sub, "ExecutablePath").map(|p| p.to_lowercase()).as_deref() == Some(exe.as_str()) {
-                let mut v: u32 = 0;
-                let mut len = 4u32;
-                let got = RegGetValueW(root, sub.as_ptr(), wide("IsPromoted").as_ptr(), RRF_RT_REG_DWORD,
-                    null_mut(), &mut v as *mut u32 as _, &mut len) == 0;
-                result = Some(got && v != 0);
+                result = Some(sub);
                 break;
             }
         }
         RegCloseKey(root);
         result
+    }
+}
+
+const NOTIFY_ICON_BASE: &str = "Control Panel\\NotifyIconSettings";
+
+/// Стоит ли иконка на панели задач (а не под «^»): IsPromoted — 1 на панели,
+/// нет значения или 0 — спрятана. None — записи об иконке ещё нет.
+fn icon_promoted() -> Option<bool> {
+    use windows_sys::Win32::System::Registry::*;
+    let sub = notify_icon_key()?;
+    unsafe {
+        let mut root: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, wide(NOTIFY_ICON_BASE).as_ptr(), 0, KEY_READ, &mut root) != 0 {
+            return None;
+        }
+        let mut v: u32 = 0;
+        let mut len = 4u32;
+        let got = RegGetValueW(root, sub.as_ptr(), wide("IsPromoted").as_ptr(), RRF_RT_REG_DWORD,
+            null_mut(), &mut v as *mut u32 as _, &mut len) == 0;
+        RegCloseKey(root);
+        Some(got && v != 0)
+    }
+}
+
+/// Просит Windows держать иконку на панели, а не под «^». Задокументированного способа нет:
+/// у Shell_NotifyIcon есть только NIS_HIDDEN (спрятать), обратного флага не существует,
+/// поэтому пишем в ту же запись реестра, откуда Explorer это и читает. Применяется при
+/// следующем входе в Windows. true — значение записано.
+fn promote_icon() -> bool {
+    use windows_sys::Win32::System::Registry::*;
+    let Some(sub) = notify_icon_key() else { return false };
+    unsafe {
+        let mut root: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, wide(NOTIFY_ICON_BASE).as_ptr(), 0, KEY_WRITE, &mut root) != 0 {
+            return false;
+        }
+        let one: u32 = 1;
+        let ok = RegSetKeyValueW(root, sub.as_ptr(), wide("IsPromoted").as_ptr(), REG_DWORD,
+            &one as *const u32 as _, 4) == 0;
+        RegCloseKey(root);
+        ok
+    }
+}
+
+/// Отметка «иконку уже вытаскивали»: делаем это один раз, чтобы не возвращать её на панель
+/// каждый запуск, если человек сознательно убрал её обратно под «^».
+const OWN_KEY: &str = "Software\\trayclock";
+
+fn promote_done() -> bool {
+    use windows_sys::Win32::System::Registry::*;
+    unsafe {
+        let mut v: u32 = 0;
+        let mut len = 4u32;
+        RegGetValueW(HKEY_CURRENT_USER, wide(OWN_KEY).as_ptr(), wide("PromotedOnce").as_ptr(),
+            RRF_RT_REG_DWORD, null_mut(), &mut v as *mut u32 as _, &mut len) == 0 && v != 0
+    }
+}
+
+fn mark_promote_done() {
+    use windows_sys::Win32::System::Registry::*;
+    unsafe {
+        let mut key: HKEY = null_mut();
+        if RegCreateKeyExW(HKEY_CURRENT_USER, wide(OWN_KEY).as_ptr(), 0, null_mut(), 0,
+            KEY_WRITE, null_mut(), &mut key, null_mut()) != 0
+        {
+            return;
+        }
+        let one: u32 = 1;
+        RegSetValueExW(key, wide("PromotedOnce").as_ptr(), 0, REG_DWORD, &one as *const u32 as _, 4);
+        RegCloseKey(key);
+    }
+}
+
+/// Через несколько секунд после старта: если иконка оказалась под «^», один раз просим
+/// Windows вытащить её на панель и в любом случае объясняем человеку, что происходит —
+/// молча неработающая иконка и была главной неочевидностью.
+unsafe fn check_promoted(host: HWND) {
+    if icon_promoted() != Some(false) {
+        return;
+    }
+    let allow = weather::ini_value("promote")
+        .map_or(true, |v| !matches!(v.to_lowercase().as_str(), "off" | "no" | "false" | "0"));
+
+    if allow && !promote_done() && promote_icon() {
+        mark_promote_done();
+        // Реестр теперь говорит «на панели», но Explorer применит это только при следующем
+        // входе: до тех пор иконка под стрелкой, и её прямоугольник по-прежнему чужой.
+        PROMOTE_PENDING.store(true, Relaxed);
+        balloon(host, "Иконка часов закреплена",
+            "Часы будут стоять прямо на панели задач со следующего входа в Windows. \
+             Пока они под «^»: правый клик по иконке → «Показать часы».");
+    } else {
+        balloon(host, "Часы спрятаны под «^»",
+            "Перетащите иконку часов на панель задач — тогда окно открывается по зажатию \
+             левой кнопки. Пока она скрыта: правый клик по иконке → «Показать часы».");
     }
 }
 
@@ -418,9 +554,19 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
                 let r = icon_rect();
                 let p = ms.pt;
                 if r.right > r.left && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom {
+                    // Нажали на саму иконку — возвращаемся к обычному показу «пока зажато».
+                    STICKY.store(false, Relaxed);
                     HOLDING.store(true, Relaxed);
                     PostMessageW(host, WM_HOLD, 1, 0);
                     return 1;
+                }
+                // Закреплённый показ убираем щелчком мимо окна, но сам щелчок не съедаем.
+                if STICKY.load(Relaxed) {
+                    let mut wr: RECT = zeroed();
+                    GetWindowRect(POPUP.load(Relaxed) as HWND, &mut wr);
+                    if p.x < wr.left || p.x >= wr.right || p.y < wr.top || p.y >= wr.bottom {
+                        PostMessageW(host, WM_HOLD, 0, 0);
+                    }
                 }
             }
             WM_LBUTTONUP => {
@@ -487,13 +633,33 @@ unsafe fn hide_popup() {
         log("hide");
     }
     let popup = POPUP.load(Relaxed) as HWND;
+    STICKY.store(false, Relaxed);
+    KillTimer(HOST.load(Relaxed) as HWND, TIMER_STICKY_EXIT);
     KillTimer(popup, TIMER_HOLD);
     ShowWindow(popup, SW_HIDE);
+}
+
+/// Показ по пункту меню: кнопку никто не держит, поэтому окно закрепляем —
+/// уходит по щелчку мимо или через четверть минуты.
+unsafe fn show_sticky(host: HWND) {
+    let r = icon_rect();
+    let anchor = if r.right > r.left {
+        POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 }
+    } else {
+        let mut pt: POINT = zeroed();
+        GetCursorPos(&mut pt);
+        pt
+    };
+    STICKY.store(true, Relaxed);
+    show_popup(anchor);
+    SetTimer(host, TIMER_STICKY_EXIT, 15_000, None);
 }
 
 unsafe fn show_menu(host: HWND) {
     let menu = CreatePopupMenu();
     let items = [
+        (CMD_SHOW, "Показать часы"),
+        (0, ""),
         (CMD_REFRESH, "Обновить погоду"),
         (CMD_SETTINGS, "Настройки (trayclock.ini)"),
         (CMD_AUTOSTART, "Запускать при входе в Windows"),
@@ -518,6 +684,7 @@ unsafe fn show_menu(host: HWND) {
     DestroyMenu(menu);
 
     match cmd as usize {
+        CMD_SHOW => show_sticky(host),
         CMD_REFRESH => weather::refresh_now(),
         CMD_SETTINGS => {
             let path = weather::ensure_config();

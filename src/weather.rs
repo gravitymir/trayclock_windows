@@ -58,6 +58,12 @@ city =
 # Можно задать вручную (proxy = http://192.168.1.1:3128)
 # или запретить (proxy = none). Учитывается при запуске программы.
 # proxy =
+
+# Если иконка оказалась под стрелкой «^», один раз вытащить её на панель задач
+# (применяется со следующего входа в Windows). promote = off — не трогать,
+# только подсказать. Спрятанную иконку нельзя зажать, поэтому часы там
+# открываются лишь через правый клик → «Показать часы».
+# promote = on
 ";
 
 pub fn refresh_now() {
@@ -136,21 +142,26 @@ pub fn start(host: isize) {
     });
 }
 
-/// Прокси, заданный вручную в trayclock.ini.
-fn ini_proxy() -> Option<String> {
+/// Значение ключа из trayclock.ini: None, если ключа нет, он закомментирован или пуст.
+pub fn ini_value(key: &str) -> Option<String> {
     let text = std::fs::read_to_string(config_path()).ok()?;
     for line in text.trim_start_matches('\u{feff}').lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
-        let Some((key, value)) = line.split_once('=') else { continue };
-        if key.trim().eq_ignore_ascii_case("proxy") {
+        let Some((k, value)) = line.split_once('=') else { continue };
+        if k.trim().eq_ignore_ascii_case(key) {
             let value = value.trim();
             return if value.is_empty() { None } else { Some(value.to_string()) };
         }
     }
     None
+}
+
+/// Прокси, заданный вручную в trayclock.ini.
+fn ini_proxy() -> Option<String> {
+    ini_value("proxy")
 }
 
 fn wide(s: &str) -> Vec<u16> {
